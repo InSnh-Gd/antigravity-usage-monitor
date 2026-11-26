@@ -1926,7 +1926,7 @@ function hasContextBreakdownPayload(chat) {
   );
 }
 
-const DELTA_CACHE_MAX_ENTRIES = 4;
+const DELTA_CACHE_MAX_ENTRIES = 6;
 const DELTA_TAIL_WINDOW = 32;
 const DELTA_MAX_SPAN = 2000;
 const NON_TERMINAL_STEP_STATUSES = [0, 1, 2, 8, 9, 11];
@@ -2100,7 +2100,7 @@ function formatTrajectoryReadResult(state) {
   };
 }
 
-function tryReadLocalSqliteTrajectoryDelta(db, cached) {
+function tryReadLocalSqliteTrajectoryDelta(db, cached, isRunning) {
   const stepMaxRow = db.prepare('SELECT MAX(idx) AS maxIdx FROM steps').get();
   if (!stepMaxRow || stepMaxRow.maxIdx === null || stepMaxRow.maxIdx === undefined) {
     return null;
@@ -2119,8 +2119,14 @@ function tryReadLocalSqliteTrajectoryDelta(db, cached) {
     return null;
   }
 
-  const prevTailStartPos = Math.max(0, cached.ownSteps.length - 16);
-  const prevTailMinIdx = cached.ownSteps[prevTailStartPos]?.idx ?? 0;
+  const prevTailStartPos = Math.min(
+    cached.lastRunningTailStart ?? cached.ownSteps.length,
+    cached.ownSteps.length
+  );
+  const prevTailMinIdx =
+    prevTailStartPos < cached.ownSteps.length
+      ? (cached.ownSteps[prevTailStartPos]?.idx ?? cached.maxStepIdx)
+      : cached.maxStepIdx;
   const tailFromIdx = Math.min(Math.max(0, cached.maxStepIdx - DELTA_TAIL_WINDOW + 1), prevTailMinIdx);
   if (curMaxStepIdx - tailFromIdx > DELTA_MAX_SPAN) {
     return null;
@@ -2358,11 +2364,11 @@ function tryReadLocalSqliteTrajectoryDelta(db, cached) {
     }
   }
 
-  const runningTailStart = Math.max(0, cached.ownSteps.length - 16);
-  // 离开或进入 16 步运行尾窗的步骤也需按新 keepFullText/type 重建
+  const runningTailStart = isRunning ? Math.max(0, cached.ownSteps.length - 16) : cached.ownSteps.length;
+  // 离开或进入 16 步运行尾窗（含 RUNNING <-> IDLE 切换）的步骤也需按新 keepFullText/type 重建
   const checkTailFrom = Math.min(prevTailStartPos, runningTailStart);
   for (let pos = checkTailFrom; pos < cached.ownSteps.length; pos++) {
-    const wantInTail = pos >= runningTailStart;
+    const wantInTail = isRunning && pos >= runningTailStart;
     if (cached.ownSteps[pos].inRunningTail !== wantInTail) {
       dirtyOwnPositions.add(pos);
     }
@@ -2371,7 +2377,7 @@ function tryReadLocalSqliteTrajectoryDelta(db, cached) {
   const payloadIndices = [];
   for (const pos of dirtyOwnPositions) {
     const slot = cached.ownSteps[pos];
-    const inRunningTail = pos >= runningTailStart;
+    const inRunningTail = isRunning && pos >= runningTailStart;
     const { isInvSub, isGenImg } = classifyStepRecord(slot);
     if (needsStepPayload(slot, cached.isChildTrajectory, inRunningTail, isInvSub, isGenImg)) {
       payloadIndices.push(slot.idx);
@@ -2382,7 +2388,7 @@ function tryReadLocalSqliteTrajectoryDelta(db, cached) {
   const sortedDirty = [...dirtyOwnPositions].sort((a, b) => a - b);
   for (const pos of sortedDirty) {
     const slot = cached.ownSteps[pos];
-    const inRunningTail = pos >= runningTailStart;
+    const inRunningTail = isRunning && pos >= runningTailStart;
     const { stepObj, firstPrompt } = buildStepObjectFromRecord(
       slot,
       cached.genByStep,
@@ -2397,6 +2403,7 @@ function tryReadLocalSqliteTrajectoryDelta(db, cached) {
     }
   }
 
+  cached.lastRunningTailStart = runningTailStart;
   cached.rawTableStepCount += newlyAddedRawCount;
   cached.maxStepIdx = curMaxStepIdx;
   const nextRawTail = new Set();
@@ -2436,31 +2443,25 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
   const isRunning = Boolean(options?.isRunning);
   const dbIno = Number(statSync(dbFilePath, { throwIfNoEntry: false })?.ino || 0);
 
-  if (!isRunning) {
-    sqliteTrajectoryDeltaCache.delete(dbFilePath);
-  }
-
   try {
     return withReadOnlySqliteDb(dbFilePath, (db) => {
-      if (isRunning) {
-        const cached = sqliteTrajectoryDeltaCache.get(dbFilePath);
-        if (
-          cached &&
-          cached.ino === dbIno &&
-          (!normCid || cached.normCid === normCid) &&
-          cached.maxStepIdx >= 0
-        ) {
-          try {
-            const deltaRes = tryReadLocalSqliteTrajectoryDelta(db, cached);
-            if (deltaRes) {
-              touchDeltaCacheEntry(dbFilePath, cached);
-              return deltaRes;
-            }
-          } catch {
-            // 兼容仅桩化全量 SQL 的单测或表结构差异，回退全量读取
+      const cached = sqliteTrajectoryDeltaCache.get(dbFilePath);
+      if (
+        cached &&
+        cached.ino === dbIno &&
+        (!normCid || cached.normCid === normCid) &&
+        cached.maxStepIdx >= 0
+      ) {
+        try {
+          const deltaRes = tryReadLocalSqliteTrajectoryDelta(db, cached, isRunning);
+          if (deltaRes) {
+            touchDeltaCacheEntry(dbFilePath, cached);
+            return deltaRes;
           }
-          sqliteTrajectoryDeltaCache.delete(dbFilePath);
+        } catch {
+          // 兼容仅桩化全量 SQL 的单测或表结构差异，回退全量读取
         }
+        sqliteTrajectoryDeltaCache.delete(dbFilePath);
       }
 
       let trajectoryType = 0;
@@ -2690,7 +2691,7 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
       }
 
       const rawTailIdxSet = new Set();
-      if (isRunning && maxStepIdx >= 0) {
+      if (maxStepIdx >= 0) {
         for (const row of stepRows || []) {
           const idx = Number(row?.idx);
           if (Number.isFinite(idx) && idx > maxStepIdx - DELTA_TAIL_WINDOW) {
@@ -2715,6 +2716,7 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
         generatorMetadata,
         genByStep,
         maxStepIdx,
+        lastRunningTailStart: runningTailStart,
         rawTableStepCount: (stepRows || []).length,
         rawTailIdxSet,
         ownSteps,
@@ -2724,7 +2726,7 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
       };
 
       const result = formatTrajectoryReadResult(state);
-      if (isRunning && result && maxStepIdx >= 0) {
+      if (result && maxStepIdx >= 0) {
         touchDeltaCacheEntry(dbFilePath, state);
       }
       return result;

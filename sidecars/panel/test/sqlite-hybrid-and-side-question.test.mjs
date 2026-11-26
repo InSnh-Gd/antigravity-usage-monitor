@@ -1534,7 +1534,7 @@ test('Empty-shell .db + encrypted .pb fallback recovers CLI conversation steps, 
   );
 });
 
-test('Incremental SQLite delta reader matches full scan across appends, early non-terminal transitions, running-tail exit, rewind, and IDLE eviction', async () => {
+test('Incremental SQLite delta reader matches full scan across appends, early non-terminal transitions, running-tail exit, rewind, and RUNNING/IDLE transitions', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const tmpDir = mkdtempSync(join(tmpdir(), 'ag-um-delta-test-'));
   const cid = '11111111-2222-3333-4444-555555555555';
@@ -1666,9 +1666,18 @@ test('Incremental SQLite delta reader matches full scan across appends, early no
     const freshFullRewind = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
     assert.deepStrictEqual(afterRewind, freshFullRewind, 'rewind deletion fallback must match full scan');
 
-    // 4. IDLE read evicts cache and returns full non-running result
+    // 4. IDLE read also uses delta cache cleanly and matches a fresh IDLE full scan bit-for-bit
     const idleRes = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: false });
     assert.equal(idleRes.steps.length, 42);
+    clearLocalSqliteTrajectoryDeltaCache();
+    const freshFullIdle = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: false });
+    assert.deepStrictEqual(idleRes, freshFullIdle, 'RUNNING -> IDLE delta transition must match fresh IDLE full scan');
+
+    // 5. Re-entering RUNNING from cached IDLE stays bit-for-bit identical to fresh RUNNING full scan
+    const resumedRunning = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    clearLocalSqliteTrajectoryDeltaCache();
+    const freshFullResumed = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    assert.deepStrictEqual(resumedRunning, freshFullResumed, 'IDLE -> RUNNING delta transition must match fresh RUNNING full scan');
   } finally {
     db.close();
     clearLocalSqliteTrajectoryDeltaCache();
