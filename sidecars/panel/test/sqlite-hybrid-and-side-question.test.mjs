@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, rmSync, truncateSync, utimesSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  clearLocalSqliteTrajectoryDeltaCache,
   computeSqliteWalSig,
   isSqliteDbReadyForRead,
   readLocalImageDimensionsFromUri,
@@ -1531,4 +1532,146 @@ test('Empty-shell .db + encrypted .pb fallback recovers CLI conversation steps, 
     2,
     'poll 1 and post-growth poll 3 attempted RPC once each; steady poll 2 hit cooldown without hammering LS'
   );
+});
+
+test('Incremental SQLite delta reader matches full scan across appends, early non-terminal transitions, running-tail exit, rewind, and IDLE eviction', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'ag-um-delta-test-'));
+  const cid = '11111111-2222-3333-4444-555555555555';
+  const dbPath = join(tmpDir, `${cid}.db`);
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+      CREATE TABLE steps (
+        idx integer PRIMARY KEY,
+        step_type integer NOT NULL DEFAULT 0,
+        status integer NOT NULL DEFAULT 0,
+        metadata blob,
+        step_payload blob
+      );
+      CREATE INDEX idx_steps_status ON steps(status);
+      CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
+    `);
+    db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 0, 0)').run(cid, cid);
+
+    const insStep = db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)');
+    const insGen = db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)');
+
+    // 40 initial steps: step 0 = user prompt, step 1 = early RUNNING step (outside 32-step tail once >34 steps),
+    // steps 2..39 = DONE planner responses with long text (to test keepFullText transition past 16-step tail)
+    insStep.run(
+      0,
+      14,
+      3,
+      encodeStepMeta({ createdSec: 1700000000, finishedSec: 1700000001, stepIndex: 0, originCascadeId: cid }),
+      encodeUserInputPayload('Delta test root prompt')
+    );
+    insStep.run(
+      1,
+      15,
+      2, // RUNNING (non-terminal)
+      encodeStepMeta({ createdSec: 1700000002, stepIndex: 1, originCascadeId: cid, inputTokens: 100 }),
+      encodePlannerResponsePayload('working on early sub-step...')
+    );
+    for (let i = 2; i < 40; i++) {
+      const longText = `step-${i}-` + 'x'.repeat(300);
+      insStep.run(
+        i,
+        15,
+        3,
+        encodeStepMeta({
+          createdSec: 1700000000 + i * 2,
+          finishedSec: 1700000001 + i * 2,
+          stepIndex: i,
+          originCascadeId: cid,
+          inputTokens: 100 + i,
+          outputTokens: 50,
+        }),
+        encodePlannerResponsePayload(longText)
+      );
+    }
+    const g0 = encodeGenMeta({
+      stepIndex: 39,
+      cascadeId: cid,
+      responseModel: 'gemini-3-pro',
+      modelDisplayName: 'Gemini 3 Pro',
+      estimatedTokensUsed: 10000,
+      userMsgTokens: 2000,
+    });
+    insGen.run(0, g0, g0.length);
+
+    clearLocalSqliteTrajectoryDeltaCache();
+    // 1. Cold full scan while running (populates delta cache)
+    const cold1 = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    assert.equal(cold1.steps.length, 40);
+    assert.equal(cold1.steps[1].status, 'CORTEX_STEP_STATUS_RUNNING');
+    assert.equal(cold1.firstOwnUserPrompt, 'Delta test root prompt');
+
+    // 2. Append 5 new steps (pushing steps 24..28 out of 16-step running tail),
+    //    finish early step 1 (RUNNING -> DONE outside 32-step tail), and add new gen_metadata with fresh breakdown
+    db.prepare('UPDATE steps SET status = 3, metadata = ? WHERE idx = 1').run(
+      encodeStepMeta({
+        createdSec: 1700000002,
+        finishedSec: 1700000100,
+        stepIndex: 1,
+        originCascadeId: cid,
+        inputTokens: 100,
+        outputTokens: 77,
+      })
+    );
+    for (let i = 40; i < 45; i++) {
+      insStep.run(
+        i,
+        15,
+        i === 44 ? 2 : 3,
+        encodeStepMeta({
+          createdSec: 1700000000 + i * 2,
+          finishedSec: i === 44 ? 0 : 1700000001 + i * 2,
+          stepIndex: i,
+          originCascadeId: cid,
+          inputTokens: 200 + i,
+          outputTokens: 60,
+        }),
+        encodePlannerResponsePayload(`step-${i}-` + 'y'.repeat(300))
+      );
+    }
+    const g1 = encodeGenMeta({
+      stepIndex: 44,
+      cascadeId: cid,
+      responseModel: 'gemini-3-pro',
+      modelDisplayName: 'Gemini 3 Pro',
+      estimatedTokensUsed: 15000,
+      userMsgTokens: 3500,
+    });
+    insGen.run(1, g1, g1.length);
+
+    // Delta read must match a fresh full scan bit-for-bit!
+    const delta2 = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    assert.equal(delta2.steps.length, 45);
+    assert.equal(delta2.steps[1].status, 'CORTEX_STEP_STATUS_DONE');
+    assert.equal(delta2.steps[1].metadata.modelUsage.outputTokens, 77);
+
+    clearLocalSqliteTrajectoryDeltaCache();
+    const freshFull2 = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    assert.deepStrictEqual(delta2, freshFull2, 'delta read after append + early status transition + tail shift must match full scan');
+
+    // 3. Rewind / tail deletion must trigger automatic full-scan fallback
+    db.prepare('DELETE FROM steps WHERE idx >= 42').run();
+    const afterRewind = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    assert.equal(afterRewind.steps.length, 42);
+    clearLocalSqliteTrajectoryDeltaCache();
+    const freshFullRewind = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: true });
+    assert.deepStrictEqual(afterRewind, freshFullRewind, 'rewind deletion fallback must match full scan');
+
+    // 4. IDLE read evicts cache and returns full non-running result
+    const idleRes = readLocalSqliteTrajectory(dbPath, { cascadeId: cid, isRunning: false });
+    assert.equal(idleRes.steps.length, 42);
+  } finally {
+    db.close();
+    clearLocalSqliteTrajectoryDeltaCache();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

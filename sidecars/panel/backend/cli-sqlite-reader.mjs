@@ -10,7 +10,7 @@
  *    及运行态末尾步骤，O(1) 跳过大体积工具输出页），完整保留耗时、TTFT、轮次导轨与 10 通道上下文构成。
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { extractShortPromptTitle } from '../shared/prompt-clean.mjs';
 import {
@@ -1926,9 +1926,495 @@ function hasContextBreakdownPayload(chat) {
   );
 }
 
+const DELTA_CACHE_MAX_ENTRIES = 4;
+const DELTA_TAIL_WINDOW = 32;
+const DELTA_MAX_SPAN = 2000;
+const NON_TERMINAL_STEP_STATUSES = [0, 1, 2, 8, 9, 11];
+const NON_TERMINAL_STATUS_SET = new Set(NON_TERMINAL_STEP_STATUSES);
+const NON_TERMINAL_STATUS_SQL = NON_TERMINAL_STEP_STATUSES.join(',');
+const sqliteTrajectoryDeltaCache = new Map();
+
+export function clearLocalSqliteTrajectoryDeltaCache() {
+  sqliteTrajectoryDeltaCache.clear();
+}
+
+function classifyStepRecord(rec) {
+  const isInvSub =
+    rec.stepTypeNum === 127 ||
+    (rec.stepTypeNum === 132 && isInvokeSubagentToolName(rec.metadata?.toolCall?.name));
+  const isGenImg =
+    rec.stepTypeNum === 91 ||
+    (rec.stepTypeNum === 132 && isGenerateImageToolName(rec.metadata?.toolCall?.name));
+  return { isInvSub, isGenImg };
+}
+
+function needsStepPayload(rec, isChildTrajectory, inRunningTail, isInvSub, isGenImg) {
+  return (
+    rec.stepTypeNum === 14 ||
+    rec.stepTypeNum === 15 ||
+    rec.stepTypeNum === 17 ||
+    (isChildTrajectory && rec.stepTypeNum === 101) ||
+    isInvSub ||
+    isGenImg ||
+    (inRunningTail && (rec.stepTypeNum !== 132 || !rec.metadata?.toolCall?.argumentsJson))
+  );
+}
+
+function fetchPayloadsByIndices(db, payloadIndices) {
+  const payloadByIdx = new Map();
+  if (payloadIndices.length === 0) return payloadByIdx;
+  try {
+    for (let off = 0; off < payloadIndices.length; off += SQLITE_IN_CHUNK_SIZE) {
+      const batch = payloadIndices.slice(off, off + SQLITE_IN_CHUNK_SIZE);
+      const placeholders = batch.map(() => '?').join(',');
+      const pRows = db
+        .prepare(`SELECT idx, step_payload FROM steps WHERE idx IN (${placeholders})`)
+        .all(...batch);
+      for (const pRow of pRows || []) {
+        if (pRow?.step_payload && pRow.step_payload.byteLength > 0) {
+          payloadByIdx.set(Number(pRow.idx), pRow.step_payload);
+        }
+      }
+    }
+  } catch {
+    // 兼容不含 step_payload 列的旧表
+  }
+  return payloadByIdx;
+}
+
+function buildStepObjectFromRecord(rec, genByStep, rawPayload, isChildTrajectory, inRunningTail) {
+  const { isInvSub, isGenImg } = classifyStepRecord(rec);
+  let type = '';
+  if (isInvSub) {
+    type = 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT';
+  } else if (isGenImg) {
+    type = 'CORTEX_STEP_TYPE_GENERATE_IMAGE';
+  } else if (rec.stepTypeNum === 132 && inRunningTail) {
+    type = mapRunningGenericToolStepType(rec.metadata?.toolCall?.name);
+  } else {
+    type = decodeProtoStepTypeEnum(rec.stepTypeNum);
+  }
+  const status = decodeProtoStepStatusEnum(rec.statusNum);
+  const metadata = rec.metadata;
+  const stepIdx = metadata.sourceTrajectoryStepInfo?.stepIndex ?? rec.idx;
+  const gm = genByStep.get(Number(stepIdx));
+  if (metadata.modelUsage && gm?.chatModel?.model && !metadata.modelUsage.model) {
+    metadata.modelUsage.model = gm.chatModel.model;
+  }
+
+  const stepObj = { idx: rec.idx, type, status, metadata };
+  let firstPrompt = '';
+  if (rawPayload) {
+    try {
+      const decodedPayload = decodeProtoSelectiveStepPayload(rawPayload, {
+        stepTypeNum: rec.stepTypeNum,
+        isInvokeSubagent: isInvSub,
+        isGenerateImage: isGenImg,
+        includeSystemMessage: isChildTrajectory && rec.stepTypeNum === 101,
+        keepFullText: inRunningTail,
+      });
+      if (decodedPayload.userInput) {
+        stepObj.userInput = decodedPayload.userInput;
+        if (decodedPayload.userInput.userResponse) {
+          firstPrompt = cleanShortPromptTitle(decodedPayload.userInput.userResponse, 80);
+        }
+      }
+      if (decodedPayload.systemMessage) {
+        stepObj.systemMessage = decodedPayload.systemMessage;
+        stepObj.content = decodedPayload.systemMessage.message;
+      }
+      if (decodedPayload.plannerResponse) {
+        stepObj.plannerResponse = decodedPayload.plannerResponse;
+      }
+      if (decodedPayload.errorMessage) {
+        stepObj.errorMessage = decodedPayload.errorMessage;
+      }
+      if (decodedPayload.invokeSubagent) {
+        stepObj.invokeSubagent = decodedPayload.invokeSubagent;
+      }
+      if (decodedPayload.generateImage) {
+        stepObj.generateImage = decodedPayload.generateImage;
+      }
+    } catch {
+      // 忽略单步载荷解析异常
+    }
+  }
+  return { stepObj, firstPrompt };
+}
+
+function buildGeneratorMetadataIndex(ownGenRecords) {
+  const generatorMetadata = [];
+  const genByStep = new Map();
+  for (const rec of ownGenRecords) {
+    const gm = rec.fullGm || rec.lightGm;
+    const gmItem = {
+      stepIndices: gm.stepIndices,
+      ...(gm.chatModel ? { chatModel: gm.chatModel } : {}),
+      ...(gm.plannerConfig ? { plannerConfig: gm.plannerConfig } : {}),
+    };
+    generatorMetadata.push(gmItem);
+    for (const sIdx of gm.stepIndices) {
+      genByStep.set(Number(sIdx), gmItem);
+    }
+  }
+  return { generatorMetadata, genByStep };
+}
+
+function touchDeltaCacheEntry(dbFilePath, entry) {
+  sqliteTrajectoryDeltaCache.delete(dbFilePath);
+  sqliteTrajectoryDeltaCache.set(dbFilePath, entry);
+  while (sqliteTrajectoryDeltaCache.size > DELTA_CACHE_MAX_ENTRIES) {
+    const oldestKey = sqliteTrajectoryDeltaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    sqliteTrajectoryDeltaCache.delete(oldestKey);
+  }
+}
+
+function formatTrajectoryReadResult(state) {
+  const steps = state.ownSteps.map((s) => s.stepObj);
+  if (steps.length === 0 && state.generatorMetadata.length === 0 && !state.isSideQuestion) {
+    return null;
+  }
+  const mergedMetadata = {
+    ...state.trajectoryMetadata,
+    parentConversationId: state.trajectoryMetadata.parentConversationId || state.parentConversationId,
+    rootConversationId: state.trajectoryMetadata.rootConversationId || state.rootConversationId,
+  };
+  return {
+    cascadeId: state.normCid,
+    numTotalSteps: steps.length,
+    rawTableStepCount: state.rawTableStepCount,
+    trajectoryType: state.trajectoryType,
+    isSideQuestion: state.isSideQuestion,
+    forkParentConversationId: state.forkParentConversationId,
+    firstOwnUserPrompt: state.firstOwnUserPrompt,
+    steps,
+    generatorMetadata: state.generatorMetadata,
+    rootConversationId: mergedMetadata.rootConversationId,
+    parentConversationId: mergedMetadata.parentConversationId,
+    trajectory: {
+      metadata: mergedMetadata,
+      steps,
+      generatorMetadata: state.generatorMetadata,
+    },
+  };
+}
+
+function tryReadLocalSqliteTrajectoryDelta(db, cached) {
+  const stepMaxRow = db.prepare('SELECT MAX(idx) AS maxIdx FROM steps').get();
+  if (!stepMaxRow || stepMaxRow.maxIdx === null || stepMaxRow.maxIdx === undefined) {
+    return null;
+  }
+  const curMaxStepIdx = Number(stepMaxRow.maxIdx);
+  if (!Number.isFinite(curMaxStepIdx) || curMaxStepIdx < cached.maxStepIdx) {
+    return null;
+  }
+
+  const genMaxRow = db.prepare('SELECT MAX(idx) AS maxIdx FROM gen_metadata').get();
+  const curMaxGenIdx =
+    genMaxRow && genMaxRow.maxIdx !== null && genMaxRow.maxIdx !== undefined
+      ? Number(genMaxRow.maxIdx)
+      : -1;
+  if (!Number.isFinite(curMaxGenIdx) || curMaxGenIdx < cached.maxGenIdx) {
+    return null;
+  }
+
+  const prevTailStartPos = Math.max(0, cached.ownSteps.length - 16);
+  const prevTailMinIdx = cached.ownSteps[prevTailStartPos]?.idx ?? 0;
+  const tailFromIdx = Math.min(Math.max(0, cached.maxStepIdx - DELTA_TAIL_WINDOW + 1), prevTailMinIdx);
+  if (curMaxStepIdx - tailFromIdx > DELTA_MAX_SPAN) {
+    return null;
+  }
+
+  const tailRows = db
+    .prepare('SELECT idx, step_type, status, metadata FROM steps WHERE idx >= ? ORDER BY idx ASC')
+    .all(tailFromIdx);
+
+  // 检测尾部区间是否有行被删除/回滚，若有则回退全量扫描
+  const seenPrevTailRaw = new Set();
+  let newlyAddedRawCount = 0;
+  for (const row of tailRows || []) {
+    const idx = Number(row?.idx);
+    if (!Number.isFinite(idx)) return null;
+    if (idx <= cached.maxStepIdx) {
+      seenPrevTailRaw.add(idx);
+    } else {
+      newlyAddedRawCount += 1;
+    }
+  }
+  for (const oldIdx of cached.rawTailIdxSet) {
+    if (oldIdx >= tailFromIdx && !seenPrevTailRaw.has(oldIdx)) {
+      return null;
+    }
+  }
+
+  // 1. 增量读取新增 gen_metadata
+  const newlyAddedGenItems = [];
+  if (curMaxGenIdx > cached.maxGenIdx) {
+    const newGenRows = db
+      .prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC')
+      .all(cached.maxGenIdx);
+    const newOwnGen = [];
+    for (const row of newGenRows || []) {
+      if (!row?.data) continue;
+      const gIdx = Number(row.idx);
+      try {
+        const decoded = decodeProtoGeneratorMeta(row.data, false);
+        if (!decoded) continue;
+        const gmCid = String(decoded.extraMeta?.cascade_id || '')
+          .trim()
+          .toLowerCase();
+        if (gmCid && cached.normCid && gmCid !== cached.normCid) {
+          continue;
+        }
+        if (!cached.rootConversationId && decoded.extraMeta?.root_cascade_id) {
+          cached.rootConversationId = String(decoded.extraMeta.root_cascade_id).trim().toLowerCase();
+        }
+        if (!cached.parentConversationId && decoded.extraMeta?.parent_cascade_id) {
+          cached.parentConversationId = String(decoded.extraMeta.parent_cascade_id)
+            .trim()
+            .toLowerCase();
+        }
+        newOwnGen.push({
+          idx: gIdx,
+          byteLength: Number(row.data.byteLength || 0),
+          rawData: row.data,
+          lightGm: decoded,
+          fullGm: null,
+        });
+      } catch {
+        // 忽略单条损坏的 generatorMetadata
+      }
+    }
+
+    if (newOwnGen.length > 0) {
+      let foundIndexedBreakdown = false;
+      let foundUnindexedBreakdown = false;
+      const newFullIndices = [];
+      for (let i = newOwnGen.length - 1; i >= 0; i--) {
+        const rec = newOwnGen[i];
+        if (foundUnindexedBreakdown && rec.byteLength <= 2048) {
+          continue;
+        }
+        try {
+          const fullDecoded = decodeProtoGeneratorMeta(rec.rawData, true);
+          if (fullDecoded) {
+            rec.fullGm = fullDecoded;
+            newFullIndices.push(rec.idx);
+            if (hasContextBreakdownPayload(fullDecoded.chatModel)) {
+              if (Array.isArray(fullDecoded.stepIndices) && fullDecoded.stepIndices.length > 0) {
+                foundIndexedBreakdown = true;
+                break;
+              }
+              foundUnindexedBreakdown = true;
+            }
+          }
+        } catch {
+          // 保留轻量版本
+        }
+      }
+      if (foundIndexedBreakdown) {
+        for (const oldRec of cached.ownGenRecords) {
+          if (cached.fullDecodedGenIndices.has(oldRec.idx)) {
+            oldRec.fullGm = null;
+          }
+        }
+        cached.fullDecodedGenIndices.clear();
+      }
+      for (const idx of newFullIndices) {
+        cached.fullDecodedGenIndices.add(idx);
+      }
+      for (const rec of newOwnGen) {
+        rec.rawData = null;
+        cached.ownGenRecords.push(rec);
+        const gm = rec.fullGm || rec.lightGm;
+        newlyAddedGenItems.push({
+          stepIndices: gm.stepIndices,
+          ...(gm.chatModel ? { chatModel: gm.chatModel } : {}),
+          ...(gm.plannerConfig ? { plannerConfig: gm.plannerConfig } : {}),
+        });
+      }
+      const rebuilt = buildGeneratorMetadataIndex(cached.ownGenRecords);
+      cached.generatorMetadata = rebuilt.generatorMetadata;
+      cached.genByStep = rebuilt.genByStep;
+      cached.isChildTrajectory =
+        !cached.isSideQuestion &&
+        Boolean(
+          cached.trajectoryMetadata.parentConversationId ||
+            cached.parentConversationId ||
+            (cached.trajectoryMetadata.rootConversationId &&
+              cached.trajectoryMetadata.rootConversationId !== cached.normCid) ||
+            (cached.rootConversationId && cached.rootConversationId !== cached.normCid) ||
+            cached.trajectoryMetadata.subagentSpec
+        );
+    }
+    cached.maxGenIdx = curMaxGenIdx;
+  }
+
+  // 2. 增量读取早期非终态与上轮挂起步骤（走 idx_steps_status 与主键索引，零全表扫描）
+  const earlierRowsByIdx = new Map();
+  const activeEarlierRows = db
+    .prepare(
+      `SELECT idx, step_type, status, metadata FROM steps WHERE idx < ? AND status IN (${NON_TERMINAL_STATUS_SQL})`
+    )
+    .all(tailFromIdx);
+  for (const row of activeEarlierRows || []) {
+    earlierRowsByIdx.set(Number(row.idx), row);
+  }
+  const prevPendingEarlier = [];
+  for (const pIdx of cached.pendingStepIndices) {
+    if (pIdx < tailFromIdx && !earlierRowsByIdx.has(pIdx)) {
+      prevPendingEarlier.push(pIdx);
+    }
+  }
+  if (prevPendingEarlier.length > 0) {
+    for (let off = 0; off < prevPendingEarlier.length; off += SQLITE_IN_CHUNK_SIZE) {
+      const batch = prevPendingEarlier.slice(off, off + SQLITE_IN_CHUNK_SIZE);
+      const placeholders = batch.map(() => '?').join(',');
+      const rows = db
+        .prepare(`SELECT idx, step_type, status, metadata FROM steps WHERE idx IN (${placeholders})`)
+        .all(...batch);
+      for (const row of rows || []) {
+        earlierRowsByIdx.set(Number(row.idx), row);
+      }
+    }
+  }
+
+  // 更新挂起步骤集合
+  const nextPending = new Set();
+  for (const row of earlierRowsByIdx.values()) {
+    if (NON_TERMINAL_STATUS_SET.has(Number(row?.status || 0))) {
+      nextPending.add(Number(row.idx));
+    }
+  }
+  for (const row of tailRows || []) {
+    if (NON_TERMINAL_STATUS_SET.has(Number(row?.status || 0))) {
+      nextPending.add(Number(row.idx));
+    }
+  }
+  cached.pendingStepIndices = nextPending;
+
+  // 合并变更步骤元数据
+  const refreshedRawRows = [...earlierRowsByIdx.values(), ...(tailRows || [])];
+  const dirtyOwnPositions = new Set();
+  for (const row of refreshedRawRows) {
+    const idx = Number(row.idx);
+    const stepTypeNum = Number(row?.step_type || 0);
+    const statusNum = Number(row?.status || 0);
+    let metadata = { sourceTrajectoryStepInfo: { stepIndex: idx } };
+    if (row?.metadata && row.metadata.byteLength > 0) {
+      try {
+        metadata = decodeProtoStepMeta(row.metadata, idx);
+      } catch {
+        // 忽略单步元数据解码异常
+      }
+    }
+    const originCid = String(metadata.sourceTrajectoryStepInfo?.cascadeId || '')
+      .trim()
+      .toLowerCase();
+    if (originCid && cached.normCid && originCid !== cached.normCid) {
+      continue;
+    }
+
+    const existingPos = cached.ownStepPosByIdx.get(idx);
+    if (existingPos !== undefined) {
+      const slot = cached.ownSteps[existingPos];
+      slot.stepTypeNum = stepTypeNum;
+      slot.statusNum = statusNum;
+      slot.metadata = metadata;
+      dirtyOwnPositions.add(existingPos);
+    } else {
+      const lastOwnIdx =
+        cached.ownSteps.length > 0 ? cached.ownSteps[cached.ownSteps.length - 1].idx : -1;
+      if (idx < lastOwnIdx) {
+        // 出现乱序插入，安全退回全量扫描
+        return null;
+      }
+      const pos = cached.ownSteps.length;
+      cached.ownSteps.push({
+        idx,
+        stepTypeNum,
+        statusNum,
+        metadata,
+        stepObj: null,
+        inRunningTail: false,
+      });
+      cached.ownStepPosByIdx.set(idx, pos);
+      dirtyOwnPositions.add(pos);
+    }
+  }
+
+  // 若新增 gen_metadata 补全了早期步骤的模型归属，顺带回填
+  for (const gmItem of newlyAddedGenItems) {
+    const model = gmItem.chatModel?.model;
+    if (!model) continue;
+    for (const sIdx of gmItem.stepIndices || []) {
+      const pos = cached.ownStepPosByIdx.get(Number(sIdx));
+      if (pos === undefined) continue;
+      const slot = cached.ownSteps[pos];
+      if (slot?.metadata?.modelUsage && !slot.metadata.modelUsage.model) {
+        slot.metadata.modelUsage.model = model;
+      }
+    }
+  }
+
+  const runningTailStart = Math.max(0, cached.ownSteps.length - 16);
+  // 离开或进入 16 步运行尾窗的步骤也需按新 keepFullText/type 重建
+  const checkTailFrom = Math.min(prevTailStartPos, runningTailStart);
+  for (let pos = checkTailFrom; pos < cached.ownSteps.length; pos++) {
+    const wantInTail = pos >= runningTailStart;
+    if (cached.ownSteps[pos].inRunningTail !== wantInTail) {
+      dirtyOwnPositions.add(pos);
+    }
+  }
+
+  const payloadIndices = [];
+  for (const pos of dirtyOwnPositions) {
+    const slot = cached.ownSteps[pos];
+    const inRunningTail = pos >= runningTailStart;
+    const { isInvSub, isGenImg } = classifyStepRecord(slot);
+    if (needsStepPayload(slot, cached.isChildTrajectory, inRunningTail, isInvSub, isGenImg)) {
+      payloadIndices.push(slot.idx);
+    }
+  }
+  const payloadByIdx = fetchPayloadsByIndices(db, payloadIndices);
+
+  const sortedDirty = [...dirtyOwnPositions].sort((a, b) => a - b);
+  for (const pos of sortedDirty) {
+    const slot = cached.ownSteps[pos];
+    const inRunningTail = pos >= runningTailStart;
+    const { stepObj, firstPrompt } = buildStepObjectFromRecord(
+      slot,
+      cached.genByStep,
+      payloadByIdx.get(slot.idx),
+      cached.isChildTrajectory,
+      inRunningTail
+    );
+    slot.stepObj = stepObj;
+    slot.inRunningTail = inRunningTail;
+    if (!cached.firstOwnUserPrompt && firstPrompt) {
+      cached.firstOwnUserPrompt = firstPrompt;
+    }
+  }
+
+  cached.rawTableStepCount += newlyAddedRawCount;
+  cached.maxStepIdx = curMaxStepIdx;
+  const nextRawTail = new Set();
+  for (const row of tailRows || []) {
+    const idx = Number(row.idx);
+    if (idx > curMaxStepIdx - DELTA_TAIL_WINDOW) {
+      nextRawTail.add(idx);
+    }
+  }
+  cached.rawTailIdxSet = nextRawTail;
+
+  return formatTrajectoryReadResult(cached);
+}
+
 /**
  * 从单个会话的本地 SQLite 数据库（`<product>/conversations/<cascadeId>.db`）提取步骤元数据、按需载荷与生成器元数据。
  * 自动过滤分叉/旁路提问克隆自父会话的步骤（`originCid !== cascadeId`），并按需解码末尾上下文拆解。
+ * 运行态会话（`isRunning: true`）走基于主键与 `idx_steps_status` 索引的增量 Delta 缓存，结束切回 IDLE 时自动全量校验并释放缓存。
  *
  * @param {string} dbFilePath
  * @param {{ cascadeId?: string, isRunning?: boolean }} [options={}]
@@ -1948,9 +2434,35 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
     }
   }
   const isRunning = Boolean(options?.isRunning);
+  const dbIno = Number(statSync(dbFilePath, { throwIfNoEntry: false })?.ino || 0);
+
+  if (!isRunning) {
+    sqliteTrajectoryDeltaCache.delete(dbFilePath);
+  }
 
   try {
     return withReadOnlySqliteDb(dbFilePath, (db) => {
+      if (isRunning) {
+        const cached = sqliteTrajectoryDeltaCache.get(dbFilePath);
+        if (
+          cached &&
+          cached.ino === dbIno &&
+          (!normCid || cached.normCid === normCid) &&
+          cached.maxStepIdx >= 0
+        ) {
+          try {
+            const deltaRes = tryReadLocalSqliteTrajectoryDelta(db, cached);
+            if (deltaRes) {
+              touchDeltaCacheEntry(dbFilePath, cached);
+              return deltaRes;
+            }
+          } catch {
+            // 兼容仅桩化全量 SQL 的单测或表结构差异，回退全量读取
+          }
+          sqliteTrajectoryDeltaCache.delete(dbFilePath);
+        }
+      }
+
       let trajectoryType = 0;
       try {
         const metaRow = db
@@ -2017,10 +2529,13 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
 
       const genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
       const ownGenRecords = [];
+      let maxGenIdx = -1;
       let rootConversationId = trajectoryMetadata.rootConversationId || '';
       let parentConversationId = trajectoryMetadata.parentConversationId || '';
 
       for (const row of genRows || []) {
+        const gIdx = Number(row?.idx);
+        if (Number.isFinite(gIdx) && gIdx > maxGenIdx) maxGenIdx = gIdx;
         if (!row?.data) continue;
         try {
           const decoded = decodeProtoGeneratorMeta(row.data, false);
@@ -2038,12 +2553,19 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
           if (!parentConversationId && decoded.extraMeta?.parent_cascade_id) {
             parentConversationId = String(decoded.extraMeta.parent_cascade_id).trim().toLowerCase();
           }
-          ownGenRecords.push({ rawData: row.data, gm: decoded });
+          ownGenRecords.push({
+            idx: Number.isFinite(gIdx) ? gIdx : ownGenRecords.length,
+            byteLength: Number(row.data.byteLength || 0),
+            rawData: row.data,
+            lightGm: decoded,
+            fullGm: null,
+          });
         } catch {
           // 忽略单条损坏的 generatorMetadata
         }
       }
 
+      const fullDecodedGenIndices = new Set();
       if (ownGenRecords.length > 0) {
         // 从末尾向前定位最近一条包含完整上下文拆解（tokenBreakdown / promptSections / tools / messagePrompts）的记录，
         // 避免末尾紧跟 CHECKPOINT 压缩步或多条纯 plannerConfig 记录时漏解压缩前的静态上下文构成；
@@ -2051,13 +2573,14 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
         let foundUnindexedBreakdown = false;
         for (let i = ownGenRecords.length - 1; i >= 0; i--) {
           const rec = ownGenRecords[i];
-          if (foundUnindexedBreakdown && Number(rec?.rawData?.byteLength || 0) <= 2048) {
+          if (foundUnindexedBreakdown && rec.byteLength <= 2048) {
             continue;
           }
           try {
             const fullDecoded = decodeProtoGeneratorMeta(rec.rawData, true);
             if (fullDecoded) {
-              rec.gm = fullDecoded;
+              rec.fullGm = fullDecoded;
+              fullDecodedGenIndices.add(rec.idx);
               if (hasContextBreakdownPayload(fullDecoded.chatModel)) {
                 if (Array.isArray(fullDecoded.stepIndices) && fullDecoded.stepIndices.length > 0) {
                   break;
@@ -2069,30 +2592,28 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
             // 保留轻量版本
           }
         }
-      }
-
-      const generatorMetadata = [];
-      const genByStep = new Map();
-      for (const { gm } of ownGenRecords) {
-        const gmItem = {
-          stepIndices: gm.stepIndices,
-          ...(gm.chatModel ? { chatModel: gm.chatModel } : {}),
-          ...(gm.plannerConfig ? { plannerConfig: gm.plannerConfig } : {}),
-        };
-        generatorMetadata.push(gmItem);
-        for (const sIdx of gm.stepIndices) {
-          genByStep.set(Number(sIdx), gmItem);
+        for (const rec of ownGenRecords) {
+          rec.rawData = null;
         }
       }
+
+      const { generatorMetadata, genByStep } = buildGeneratorMetadataIndex(ownGenRecords);
 
       const stepRows = db
         .prepare('SELECT idx, step_type, status, metadata FROM steps ORDER BY idx ASC')
         .all();
-      const ownStepRecords = [];
+      const ownSteps = [];
+      const ownStepPosByIdx = new Map();
+      const pendingStepIndices = new Set();
+      let maxStepIdx = -1;
       for (const row of stepRows || []) {
-        const idx = Number.isFinite(Number(row?.idx)) ? Number(row.idx) : ownStepRecords.length;
+        const idx = Number.isFinite(Number(row?.idx)) ? Number(row.idx) : ownSteps.length;
+        if (idx > maxStepIdx) maxStepIdx = idx;
         const stepTypeNum = Number(row?.step_type || 0);
         const statusNum = Number(row?.status || 0);
+        if (NON_TERMINAL_STATUS_SET.has(statusNum)) {
+          pendingStepIndices.add(idx);
+        }
         let metadata = { sourceTrajectoryStepInfo: { stepIndex: idx } };
         if (row?.metadata && row.metadata.byteLength > 0) {
           try {
@@ -2108,7 +2629,15 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
           // 过滤克隆自父会话的步骤，防止双倍重复计费
           continue;
         }
-        ownStepRecords.push({ idx, stepTypeNum, statusNum, metadata });
+        ownStepPosByIdx.set(idx, ownSteps.length);
+        ownSteps.push({
+          idx,
+          stepTypeNum,
+          statusNum,
+          metadata,
+          stepObj: null,
+          inRunningTail: false,
+        });
       }
 
       const isChildTrajectory =
@@ -2123,29 +2652,16 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
         );
 
       const runningTailStart = isRunning
-        ? Math.max(0, ownStepRecords.length - 16)
-        : ownStepRecords.length;
+        ? Math.max(0, ownSteps.length - 16)
+        : ownSteps.length;
 
       const payloadIndices = [];
       try {
-        for (let i = 0; i < ownStepRecords.length; i++) {
-          const rec = ownStepRecords[i];
+        for (let i = 0; i < ownSteps.length; i++) {
+          const rec = ownSteps[i];
           const inRunningTail = isRunning && i >= runningTailStart;
-          const isInvSub =
-            rec.stepTypeNum === 127 ||
-            (rec.stepTypeNum === 132 && isInvokeSubagentToolName(rec.metadata?.toolCall?.name));
-          const isGenImg =
-            rec.stepTypeNum === 91 ||
-            (rec.stepTypeNum === 132 && isGenerateImageToolName(rec.metadata?.toolCall?.name));
-          if (
-            rec.stepTypeNum === 14 ||
-            rec.stepTypeNum === 15 ||
-            rec.stepTypeNum === 17 ||
-            (isChildTrajectory && rec.stepTypeNum === 101) ||
-            isInvSub ||
-            isGenImg ||
-            (inRunningTail && (rec.stepTypeNum !== 132 || !rec.metadata?.toolCall?.argumentsJson))
-          ) {
+          const { isInvSub, isGenImg } = classifyStepRecord(rec);
+          if (needsStepPayload(rec, isChildTrajectory, inRunningTail, isInvSub, isGenImg)) {
             payloadIndices.push(rec.idx);
           }
         }
@@ -2153,127 +2669,65 @@ export function readLocalSqliteTrajectory(dbFilePath, options = {}) {
         // 忽略索引构建异常
       }
 
-      const payloadByIdx = new Map();
-      if (payloadIndices.length > 0) {
-        try {
-          for (let off = 0; off < payloadIndices.length; off += SQLITE_IN_CHUNK_SIZE) {
-            const batch = payloadIndices.slice(off, off + SQLITE_IN_CHUNK_SIZE);
-            const placeholders = batch.map(() => '?').join(',');
-            const pRows = db
-              .prepare(`SELECT idx, step_payload FROM steps WHERE idx IN (${placeholders})`)
-              .all(...batch);
-            for (const pRow of pRows || []) {
-              if (pRow?.step_payload && pRow.step_payload.byteLength > 0) {
-                payloadByIdx.set(Number(pRow.idx), pRow.step_payload);
-              }
-            }
-          }
-        } catch {
-          // 兼容不含 step_payload 列的旧表
-        }
-      }
+      const payloadByIdx = fetchPayloadsByIndices(db, payloadIndices);
 
       let firstOwnUserPrompt = '';
-      const steps = [];
-      for (let i = 0; i < ownStepRecords.length; i++) {
-        const rec = ownStepRecords[i];
+      for (let i = 0; i < ownSteps.length; i++) {
+        const slot = ownSteps[i];
         const inRunningTail = isRunning && i >= runningTailStart;
-        const isInvSub =
-          rec.stepTypeNum === 127 ||
-          (rec.stepTypeNum === 132 && isInvokeSubagentToolName(rec.metadata?.toolCall?.name));
-        const isGenImg =
-          rec.stepTypeNum === 91 ||
-          (rec.stepTypeNum === 132 && isGenerateImageToolName(rec.metadata?.toolCall?.name));
-
-        let type = '';
-        if (isInvSub) {
-          type = 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT';
-        } else if (isGenImg) {
-          type = 'CORTEX_STEP_TYPE_GENERATE_IMAGE';
-        } else if (rec.stepTypeNum === 132 && inRunningTail) {
-          type = mapRunningGenericToolStepType(rec.metadata?.toolCall?.name);
-        } else {
-          type = decodeProtoStepTypeEnum(rec.stepTypeNum);
+        const { stepObj, firstPrompt } = buildStepObjectFromRecord(
+          slot,
+          genByStep,
+          payloadByIdx.get(slot.idx),
+          isChildTrajectory,
+          inRunningTail
+        );
+        slot.stepObj = stepObj;
+        slot.inRunningTail = inRunningTail;
+        if (!firstOwnUserPrompt && firstPrompt) {
+          firstOwnUserPrompt = firstPrompt;
         }
-        const status = decodeProtoStepStatusEnum(rec.statusNum);
-        const metadata = rec.metadata;
-        const stepIdx = metadata.sourceTrajectoryStepInfo?.stepIndex ?? rec.idx;
-        const gm = genByStep.get(Number(stepIdx));
-        if (metadata.modelUsage && gm?.chatModel?.model && !metadata.modelUsage.model) {
-          metadata.modelUsage.model = gm.chatModel.model;
-        }
+      }
 
-        const stepObj = { idx: rec.idx, type, status, metadata };
-        const rawPayload = payloadByIdx.get(rec.idx);
-        if (rawPayload) {
-          try {
-            const decodedPayload = decodeProtoSelectiveStepPayload(rawPayload, {
-              stepTypeNum: rec.stepTypeNum,
-              isInvokeSubagent: isInvSub,
-              isGenerateImage: isGenImg,
-              includeSystemMessage: isChildTrajectory && rec.stepTypeNum === 101,
-              keepFullText: inRunningTail,
-            });
-            if (decodedPayload.userInput) {
-              stepObj.userInput = decodedPayload.userInput;
-              if (!firstOwnUserPrompt && decodedPayload.userInput.userResponse) {
-                firstOwnUserPrompt = cleanShortPromptTitle(
-                  decodedPayload.userInput.userResponse,
-                  80
-                );
-              }
-            }
-            if (decodedPayload.systemMessage) {
-              stepObj.systemMessage = decodedPayload.systemMessage;
-              stepObj.content = decodedPayload.systemMessage.message;
-            }
-            if (decodedPayload.plannerResponse) {
-              stepObj.plannerResponse = decodedPayload.plannerResponse;
-            }
-            if (decodedPayload.errorMessage) {
-              stepObj.errorMessage = decodedPayload.errorMessage;
-            }
-            if (decodedPayload.invokeSubagent) {
-              stepObj.invokeSubagent = decodedPayload.invokeSubagent;
-            }
-            if (decodedPayload.generateImage) {
-              stepObj.generateImage = decodedPayload.generateImage;
-            }
-          } catch {
-            // 忽略单步载荷解析异常
+      const rawTailIdxSet = new Set();
+      if (isRunning && maxStepIdx >= 0) {
+        for (const row of stepRows || []) {
+          const idx = Number(row?.idx);
+          if (Number.isFinite(idx) && idx > maxStepIdx - DELTA_TAIL_WINDOW) {
+            rawTailIdxSet.add(idx);
           }
         }
-        steps.push(stepObj);
       }
 
-      if (steps.length === 0 && generatorMetadata.length === 0 && !isSideQuestion) {
-        return null;
-      }
-
-      const mergedMetadata = {
-        ...trajectoryMetadata,
-        parentConversationId: trajectoryMetadata.parentConversationId || parentConversationId,
-        rootConversationId: trajectoryMetadata.rootConversationId || rootConversationId,
-      };
-
-      return {
-        cascadeId: normCid,
-        numTotalSteps: steps.length,
-        rawTableStepCount: stepRows.length,
+      const state = {
+        ino: dbIno,
+        normCid,
         trajectoryType,
         isSideQuestion,
+        trajectoryMetadata,
         forkParentConversationId,
-        firstOwnUserPrompt,
-        steps,
+        rootConversationId,
+        parentConversationId,
+        isChildTrajectory,
+        maxGenIdx,
+        ownGenRecords,
+        fullDecodedGenIndices,
         generatorMetadata,
-        rootConversationId: mergedMetadata.rootConversationId,
-        parentConversationId: mergedMetadata.parentConversationId,
-        trajectory: {
-          metadata: mergedMetadata,
-          steps,
-          generatorMetadata,
-        },
+        genByStep,
+        maxStepIdx,
+        rawTableStepCount: (stepRows || []).length,
+        rawTailIdxSet,
+        ownSteps,
+        ownStepPosByIdx,
+        pendingStepIndices,
+        firstOwnUserPrompt,
       };
+
+      const result = formatTrajectoryReadResult(state);
+      if (isRunning && result && maxStepIdx >= 0) {
+        touchDeltaCacheEntry(dbFilePath, state);
+      }
+      return result;
     });
   } catch {
     return null;
