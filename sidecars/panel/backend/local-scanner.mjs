@@ -40,6 +40,7 @@ import {
   isSqliteDbReadyForRead,
   readAnnotationTitleForCascade,
   readLocalImageDimensionsFromUri,
+  clearLocalSqliteTrajectoryDeltaCache,
   readLocalSqliteTrajectory,
   readLocalSummaryIndex,
   readLocalSummarySnapshot,
@@ -638,6 +639,7 @@ export function clearScannerRuntimeMemos(endpointId = null) {
   }
   failedFetchCooldownMap.clear();
   liveActivityMemo.clear();
+  clearLocalSqliteTrajectoryDeltaCache();
   transcriptTailMemo.clear();
   swarmManifestMemo.clear();
   brainDirListingMemo.clear();
@@ -3027,6 +3029,22 @@ export async function enumerateAndSyncConversations({
         (!summariesFromLocalDb ||
           conv.appSource !== 'cli' ||
           (forceRefresh && lowerCid === reqLower));
+      if (
+        conv.dbPath &&
+        sqliteAvailable &&
+        !shouldRetryOfflineUpgrade &&
+        !missingSubagentRefs &&
+        Boolean(isRunning) === Boolean(cached.wasRunning) &&
+        sigMatches
+      ) {
+        if (isRunning) {
+          const prevLive = activeLiveActivityMemo.get(lowerCid);
+          if (prevLive) {
+            conv.liveActivity = prevLive;
+          }
+        }
+        return false;
+      }
       if (
         shouldRetryOfflineUpgrade ||
         missingSubagentRefs ||
